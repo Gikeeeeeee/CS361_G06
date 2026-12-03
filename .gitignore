@@ -34,3 +34,7 @@ terraform/terraform-backend/modules/lambda/build/
 /scratch
 # load test credentials
 loadtest/users.csv
+
+# Local load-test output and terraform plan dumps
+results/
+terraform/terraform-backend/report.txt
