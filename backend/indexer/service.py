@@ -9,6 +9,7 @@ from opensearchpy import (
     OpenSearch,
     RequestsHttpConnection,
 )
+from opensearchpy.helpers import bulk
 
 from indexer.mapper import (
     deserialize_item,
@@ -69,75 +70,19 @@ class IndexerService:
             retry_on_timeout=True,
         )
 
-    def index_record(
-        self,
-        image: dict[str, Any],
-    ) -> None:
-        document = map_stream_image(image)
-        item = deserialize_item(image)
-
-        document_id = get_storage_document_id(item)
-
-        response = self.client.index(
-            index=self.index_name,
-            id=document_id,
-            body=document,
-            # OpenSearch Serverless does not support
-            # refresh="wait_for".
-            refresh=False,
-        )
-
-        print(
-            "Indexed document: "
-            f"id={document_id}, "
-            f"result={response.get('result')}"
-        )
-
-    def delete_record(
-        self,
-        keys: dict[str, Any],
-    ) -> None:
-        document_id = get_deleted_document_id(keys)
-
-        try:
-            response = self.client.delete(
-                index=self.index_name,
-                id=document_id,
-                refresh=False,
-            )
-
-            print(
-                "Deleted document: "
-                f"id={document_id}, "
-                f"result={response.get('result')}"
-            )
-
-        except Exception as exc:
-            # OpenSearch can return a not-found error if the
-            # document is already missing. That should not
-            # break DynamoDB Stream processing.
-            error_info = getattr(exc, "info", {})
-
-            if (
-                isinstance(error_info, dict)
-                and error_info.get("result") == "not_found"
-            ):
-                print(
-                    "Document already missing: "
-                    f"id={document_id}"
-                )
-                return
-
-            raise
-
-    def process_record(
+    def _to_action(
         self,
         record: dict[str, Any],
-    ) -> None:
+    ) -> dict[str, Any] | None:
         event_name = record.get("eventName")
+        dynamodb = record.get("dynamodb", {})
+
+        # CSV import job bookkeeping (#241) is not searchable content.
+        pk = dynamodb.get("Keys", {}).get("PK", {}).get("S", "")
+        if pk.startswith("IMPORT_JOB#"):
+            return None
 
         if event_name in {"INSERT", "MODIFY"}:
-            dynamodb = record.get("dynamodb", {})
             new_image = dynamodb.get("NewImage")
 
             if not new_image:
@@ -145,18 +90,26 @@ class IndexerService:
                     f"{event_name} record has no NewImage."
                 )
 
-            self.index_record(new_image)
-            return
+            return {
+                "_op_type": "index",
+                "_index": self.index_name,
+                "_id": get_storage_document_id(
+                    deserialize_item(new_image)
+                ),
+                "_source": map_stream_image(new_image),
+            }
 
         if event_name == "REMOVE":
-            dynamodb = record.get("dynamodb", {})
             keys = dynamodb.get("Keys")
 
             if not keys:
                 raise ValueError("REMOVE record has no Keys.")
 
-            self.delete_record(keys)
-            return
+            return {
+                "_op_type": "delete",
+                "_index": self.index_name,
+                "_id": get_deleted_document_id(keys),
+            }
 
         # Ignore events we do not currently support.
         if event_name:
@@ -164,6 +117,8 @@ class IndexerService:
                 "Ignoring unsupported DynamoDB event: "
                 f"{event_name}"
             )
+
+        return None
 
     def process_event(
         self,
@@ -176,5 +131,40 @@ class IndexerService:
             f"{len(records)} record(s)"
         )
 
-        for record in records:
-            self.process_record(record)
+        actions = [
+            action
+            for action in map(self._to_action, records)
+            if action is not None
+        ]
+
+        if not actions:
+            return
+
+        # One bulk request per batch instead of one HTTP call per record:
+        # per-record calls held a Lambda slot for up to ~16 s per batch.
+        # Bulk keeps record order, so the last change to an id wins.
+        success, errors = bulk(
+            self.client,
+            actions,
+            raise_on_error=False,
+        )
+
+        # A delete of a document that is already missing must not
+        # break DynamoDB Stream processing; any other error must,
+        # so the batch is retried instead of silently dropped.
+        failed = [
+            error
+            for error in errors
+            if error.get("delete", {}).get("status") != 404
+        ]
+
+        if failed:
+            raise RuntimeError(
+                f"Bulk indexing failed for {len(failed)} action(s): "
+                f"{failed[:3]}"
+            )
+
+        print(
+            "Bulk indexed batch: "
+            f"ok={success}, already_missing={len(errors)}"
+        )
